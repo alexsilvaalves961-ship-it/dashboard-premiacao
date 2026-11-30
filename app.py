@@ -111,6 +111,107 @@ def _extrair_periodo_nome_velocidade(nome_arquivo):
     return None
   return int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
 
+def _sem_acento(txt):
+  import unicodedata
+  return "".join(c for c in unicodedata.normalize("NFKD", str(txt)) if not unicodedata.combining(c))
+
+
+def _listar_arquivos_interacoes():
+  encontrados = []
+  padrao = r"interacoes\s+manuais\s+\d{2}-\d{2}\s+a\s+\d{2}-\d{2}(?:\s+\d{4})?\.(xlsx|xlsm|xls)$"
+  for diretorio, nome in _listar_nomes_entrada():
+    if re.fullmatch(padrao, _sem_acento(nome), flags=re.IGNORECASE):
+      encontrados.append(os.path.join(diretorio, nome))
+  return sorted(encontrados, key=lambda x: os.path.basename(x).lower())
+
+
+def _token_arquivos_interacoes():
+  token = []
+  for caminho in _listar_arquivos_interacoes():
+    try:
+      token.append((caminho, os.path.getmtime(caminho), os.path.getsize(caminho)))
+    except OSError:
+      token.append((caminho, 0.0, 0))
+  return tuple(token)
+
+
+def _carregar_interacoes_manuais_raw(dt_ini, dt_fim):
+  """Lê o arquivo 'Interações manuais DD-MM a DD-MM' da competência (mesma estrutura do extrato de velocidade).
+  Alimenta o Controle de Jornada: eventos por motorista, desconto por evento conforme a categoria, sem limite."""
+  diag = {"arquivo": "", "aviso": ""}
+  try:
+    _PERSIST.diag_interacoes = diag
+  except Exception:
+    pass
+  try:
+    di = pd.Timestamp(dt_ini).date(); df = pd.Timestamp(dt_fim).date()
+  except Exception:
+    return pd.DataFrame()
+  alvo = (di.day, di.month, df.day, df.month)
+  todos = _listar_arquivos_interacoes()
+  arquivos = [c for c in todos if _extrair_periodo_nome_velocidade(c) == alvo]
+  if not arquivos:
+    if todos:
+      diag["aviso"] = ("Há arquivo(s) de interações manuais (" + ", ".join(os.path.basename(c) for c in todos)
+                       + f"), mas nenhum é da competência {di.strftime('%d/%m')} a {df.strftime('%d/%m')}. "
+                       "O nome precisa ter os dias e meses da competência, por exemplo: Interações manuais 26-10 a 25-11.xlsm")
+    return pd.DataFrame()
+  caminho = arquivos[-1]
+  diag["arquivo"] = os.path.basename(caminho)
+  try:
+    xl = pd.ExcelFile(caminho, engine="openpyxl")
+  except Exception as exc:
+    diag["aviso"] = f"Não foi possível abrir {os.path.basename(caminho)}: {exc}"
+    return pd.DataFrame()
+  abas = sorted(xl.sheet_names, key=lambda n: 0 if _sem_acento(n).strip().upper() == "GERAL" else 1)
+  cabecalhos_lidos = []
+  for aba in abas:
+    try:
+      bruto = xl.parse(aba, header=None, dtype=object)
+    except Exception:
+      continue
+    for i in range(min(len(bruto), 25)):
+      vals = [_sem_acento(DataUtils.normalizar_texto(v)).strip() for v in bruto.iloc[i].tolist()]
+      if not any(v in ("MOTORISTA", "MOTORISTAS") for v in vals):
+        continue
+      cabecalhos_lidos = [v for v in vals if v]
+      idx_mot = next(k for k, v in enumerate(vals) if v in ("MOTORISTA", "MOTORISTAS"))
+      idx_fil = vals.index("FILIAL") if "FILIAL" in vals else None
+      idx_evt = None
+      for chave in ("INTERA", "MANUA", "PICOS", "EVENTO", "QUANTIDADE", "QTD", "TOTAL"):
+        idx_evt = next((k for k, v in enumerate(vals) if chave in v and k != idx_mot), None)
+        if idx_evt is not None:
+          break
+      dados = bruto.iloc[i + 1:].copy()
+      if idx_evt is None:
+        for k in range(len(vals)):
+          if k in (idx_mot, idx_fil):
+            continue
+          if pd.to_numeric(dados.iloc[:, k], errors="coerce").fillna(0).sum() > 0:
+            idx_evt = k
+            break
+      if idx_evt is None:
+        continue
+      out = pd.DataFrame({
+          "MOTORISTA": dados.iloc[:, idx_mot].apply(DataUtils.normalizar_texto),
+          "EVENTOS": pd.to_numeric(dados.iloc[:, idx_evt], errors="coerce").fillna(0),
+      })
+      out["EVENTOS"] = out["EVENTOS"].astype(int)
+      out = out[(out["MOTORISTA"] != "") & (~out["MOTORISTA"].str.startswith("TOTAL")) & (out["EVENTOS"] > 0)].copy()
+      if out.empty:
+        diag["aviso"] = f"{os.path.basename(caminho)}: nenhum motorista com eventos foi encontrado."
+        return pd.DataFrame()
+      out["CATEGORIA"] = ""
+      out["DATA_EVENTO"] = pd.Timestamp(df).strftime("%d/%m/%Y")
+      out["OBSERVACAO"] = "Importado automaticamente do arquivo de interações manuais"
+      out["FONTE_EVENTO"] = "EXTRATO_INTERACOES_MANUAIS"
+      out["ARQUIVO_FONTE"] = os.path.basename(caminho)
+      return out[["MOTORISTA", "CATEGORIA", "DATA_EVENTO", "EVENTOS", "OBSERVACAO", "FONTE_EVENTO", "ARQUIVO_FONTE"]].reset_index(drop=True)
+  diag["aviso"] = (f"Arquivo {os.path.basename(caminho)} encontrado, mas não identifiquei as colunas. "
+                   f"Cabeçalhos lidos: {', '.join(cabecalhos_lidos[:12]) or '(nenhum)'}. Precisa ter uma coluna Motoristas e uma de eventos.")
+  return pd.DataFrame()
+
+
 def _carregar_excesso_velocidade_automatico_raw(dt_ini, dt_fim):
   """Lê o extrato mensal correspondente à competência selecionada.
 
@@ -625,7 +726,7 @@ def _salvar_csv_com_backup(df: pd.DataFrame, caminho: str):
 import time as _time
 import json as _json
 
-_VERSAO_BACKUP = "v28"
+_VERSAO_BACKUP = "v30"
 
 _EXT_DADOS = {".csv", ".parquet", ".json", ".db", ".sqlite", ".sqlite3", ".txt"}
 _NOMES_IGNORADOS = {"requirements.txt", "runtime.txt", "packages.txt", "readme.txt", "license.txt"}
@@ -1504,7 +1605,7 @@ def aplicar_descontos_eventos(df_resumo: pd.DataFrame, df_excesso: pd.DataFrame,
     if res.empty:
         return res
     for c in ["EVENTOS_EXCESSO_VELOCIDADE","DESCONTO_EXCESSO_VELOCIDADE","EVENTOS_CONTROLE_JORNADA","DESCONTO_CONTROLE_JORNADA"]:
-        res[c] = 0
+        res[c] = 0.0 if c.startswith("DESCONTO") else 0
 
     # Fonte oficial da categoria para os eventos: resultado do cálculo do motorista.
     # Isso evita VALOR/EVENTO = R$ 0,00 quando o extrato automático não traz categoria.
@@ -1550,10 +1651,6 @@ def aplicar_descontos_eventos(df_resumo: pd.DataFrame, df_excesso: pd.DataFrame,
             res.at[idx,"PREMIO"] = 0.0
             res.at[idx,"STATUS_PREMIO"] = "DESCLASSIFICADO"
             res.at[idx,"MOTIVO_DESCLASSIFICACAO"] = f"Excesso de velocidade: {ex_n} eventos (>30) - prêmio perdido integralmente"
-        elif int(res.at[idx,"EVENTOS_CONTROLE_JORNADA"]) >= 130:
-            res.at[idx,"PREMIO"] = 0.0
-            res.at[idx,"STATUS_PREMIO"] = "DESCLASSIFICADO"
-            res.at[idx,"MOTIVO_DESCLASSIFICACAO"] = f"Controle de jornada: {int(res.at[idx,'EVENTOS_CONTROLE_JORNADA'])} eventos (>=130) - prêmio perdido integralmente"
         else:
             novo = max(0.0, premio - ex_d - jo_d)
             res.at[idx,"PREMIO"] = novo
@@ -3857,7 +3954,7 @@ def gerar_html_unico_recibo(
   desconto_excesso = float(pd.to_numeric(row_data.get("DESCONTO_EXCESSO_VELOCIDADE", 0), errors="coerce") or 0)
   total_controles = eventos_jornada + eventos_excesso
   valor_total_controles = desconto_jornada + desconto_excesso
-  percentual_controles = (100.0 if eventos_jornada >= 130 or eventos_excesso > 30 else 0.0)
+  percentual_controles = (100.0 if eventos_excesso > 30 else 0.0)
   valor_total_controles_str = (
       f"R$ {valor_total_controles:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
   )
@@ -5172,6 +5269,29 @@ def _memo(chave, fn):
     memo[chave] = val
     return _copiar_res(val)
 
+def carregar_interacoes_manuais_automatico(dt_ini, dt_fim):
+    chave = ("interacoes", str(dt_ini), str(dt_fim), _token_arquivos_interacoes(), _token_dados_app())
+    return _memo(chave, lambda: _carregar_interacoes_manuais_raw(dt_ini, dt_fim))
+
+def _categoria_eventos_auto(auto, base):
+    """Categoria de cada motorista (para o valor por evento): a do resultado; senão, a do cadastro."""
+    auto = auto.copy()
+    mapa_cat = {}
+    try:
+        rr = base[-1]
+        if isinstance(rr, pd.DataFrame) and not rr.empty and "MOTORISTA" in rr.columns and "CATEGORIA" in rr.columns:
+            mapa_cat = {DataUtils.normalizar_texto(m): normalizar_categoria_evento(c) for m, c in zip(rr["MOTORISTA"], rr["CATEGORIA"]) if str(m).strip()}
+    except Exception:
+        pass
+    mapa_cad = {}
+    try:
+        for _, r in cadastro.iterrows():
+            mapa_cad[DataUtils.normalizar_texto(r.get("MOTORISTA_CADASTRO", ""))] = normalizar_categoria_evento(r.get("TIPO_CADASTRO", ""))
+    except Exception:
+        pass
+    auto["CATEGORIA"] = auto["MOTORISTA"].map(lambda m: mapa_cat.get(m) or mapa_cad.get(m) or "")
+    return auto
+
 def carregar_excesso_velocidade_automatico(dt_ini, dt_fim, *a, **k):
     chave = ("vel", str(dt_ini), str(dt_fim), _token_arquivos_velocidade(), _token_dados_app())
     return _memo(chave, lambda: _carregar_excesso_velocidade_automatico_raw(dt_ini, dt_fim, *a, **k))
@@ -5235,7 +5355,11 @@ def _aplicar_filtros_st_raw(dt_ini, dt_fim, motorista, placa, categoria, filial)
     else:
         df_excesso = _eventos_no_periodo(st.session_state.excesso_velocidade)
 
-    df_jornada = _eventos_no_periodo(st.session_state.controle_jornada)
+    automatico_j = carregar_interacoes_manuais_automatico(dt_ini, dt_fim)
+    if automatico_j is not None and not automatico_j.empty:
+        df_jornada = _categoria_eventos_auto(automatico_j, base)
+    else:
+        df_jornada = _eventos_no_periodo(st.session_state.controle_jornada)
     return recalcular_saida_dashboard(base, df_excesso, df_jornada)
 
 
@@ -5365,6 +5489,14 @@ cats_lista = ["TODAS"] + sorted(res_initial["CATEGORIA"].dropna().unique().tolis
 filiais_lista = ([FILIAL_ACESSO] if (not is_admin and FILIAL_ACESSO not in ("", "TODAS")) else ["TODAS"] + sorted([str(x) for x in cadastro["BASE_CADASTRO"].dropna().unique() if str(x).strip()]) )
 
 
+def _limpar_filtros():
+    st.session_state["flt_mot"] = "TODOS"
+    st.session_state["flt_placa"] = ""
+    st.session_state["flt_cat"] = "TODAS"
+    if is_admin:
+        st.session_state["flt_filial"] = "TODAS"
+
+
 with st.sidebar:
     st.markdown("## 🔐 Acesso")
     perfil_label = "Administrador" if is_admin else "Consulta"
@@ -5401,11 +5533,15 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-    mot = st.selectbox("Motorista", mots_lista)
-    placa = st.text_input("Placa")
-    cat = st.selectbox("Categoria", cats_lista)
-    filial = st.selectbox("Filial / Base", filiais_lista, disabled=(not is_admin))
-    if st.button("🔄 Limpar filtros", use_container_width=True): st.rerun()
+    # Valores guardados que não existem mais na lista atual são descartados (evita erro ao trocar de competência)
+    for _k, _op in (("flt_mot", mots_lista), ("flt_cat", cats_lista), ("flt_filial", filiais_lista)):
+        if _k in st.session_state and st.session_state[_k] not in _op:
+            st.session_state[_k] = _op[0]
+    mot = st.selectbox("Motorista", mots_lista, key="flt_mot")
+    placa = st.text_input("Placa", key="flt_placa")
+    cat = st.selectbox("Categoria", cats_lista, key="flt_cat")
+    filial = st.selectbox("Filial / Base", filiais_lista, disabled=(not is_admin), key="flt_filial")
+    st.button("🔄 Limpar filtros", use_container_width=True, on_click=_limpar_filtros, help="Volta motorista, placa, categoria e filial ao padrão (a competência escolhida é mantida).")
 
 render_hero(dt_ini, dt_fim)
 
@@ -6656,8 +6792,12 @@ _render_eventos_pilar(
     "excesso", "excesso_velocidade", salvar_excesso_velocidade, True,
     df_automatico=carregar_excesso_velocidade_automatico(dt_ini, dt_fim)
 )
+_diag_j = getattr(_PERSIST, "diag_interacoes", {}) or {}
+if _ABA_ATIVA == 9 and _diag_j.get("aviso"):
+    st.warning(_diag_j["aviso"])
 _render_eventos_pilar(
     9, "⏱️ Controle de Jornada - Macros e Intervalos Incorretos",
-    "Cada evento desconta 1 ponto do prêmio. Com 130 eventos ou mais no período, o prêmio é perdido integralmente.",
-    "jornada", "controle_jornada", salvar_controle_jornada, False
+    "Os eventos vêm do arquivo “Interações manuais” da competência (mesma estrutura do extrato de velocidade). Cada evento desconta o valor da categoria do motorista, igual ao excesso de velocidade, e não há limite de eventos: não existe desclassificação por quantidade.",
+    "jornada", "controle_jornada", salvar_controle_jornada, True,
+    df_automatico=carregar_interacoes_manuais_automatico(dt_ini, dt_fim)
 )
